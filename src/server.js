@@ -2,6 +2,7 @@ import { createServer } from "node:http";
 import { Server } from "socket.io";
 import app from "./app.js";
 import { connectDB } from "./config/db.js";
+import { Room } from "./models/Room.js";
 import { registerRoomHandlers } from "./sockets/rooms.js";
 
 const PORT = process.env.PORT || 4000;
@@ -23,6 +24,10 @@ process.on("unhandledRejection", (err) => console.error(err));
 
 try {
   await connectDB(process.env.MONGODB_URI);
+  // Just started: no phone is connected yet. A crash or restart skips the
+  // disconnect handler, so anyone still marked online would be stuck that
+  // way ("already in the room"). Open apps reconnect and rejoin by themselves.
+  await Room.updateMany({}, { $set: { "members.$[].isActive": false } });
   server.listen(PORT, () => {
     console.log(`API listening on http://localhost:${PORT}`);
   });
