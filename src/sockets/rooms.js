@@ -99,6 +99,14 @@ export function registerRoomHandlers(io) {
         log(socket, `→ join ${code} refused: not found`);
         return reply({ ok: false, error: "Room not found" });
       }
+      // Rooms made before pins existed: nowhere to head to.
+      if (!room.destination) {
+        log(socket, `→ join ${code} refused: no destination`);
+        return reply({
+          ok: false,
+          error: "This room is from an older version. Ask for a new code.",
+        });
+      }
 
       const member = room.members.find((m) => m.phone === phone);
       if (member?.isActive) {
