@@ -14,7 +14,8 @@
   "dependencies": {
     "cors": "^2.8.6",
     "express": "^5.3.0",
-    "mongoose": "^9.13.4"
+    "mongoose": "^9.13.4",
+    "socket.io": "^4.8.4"
   },
   "devDependencies": {
     "nodemon": "^3.1.14"

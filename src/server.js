@@ -1,11 +1,29 @@
+import { createServer } from "node:http";
+import { Server } from "socket.io";
 import app from "./app.js";
 import { connectDB } from "./config/db.js";
+import { registerRoomHandlers } from "./sockets/rooms.js";
 
 const PORT = process.env.PORT || 4000;
 
+// Express and Socket.IO share one server and port.
+const server = createServer(app);
+const io = new Server(server, {
+  cors: { origin: "*" },
+  // Ping every 10 s; no answer within 5 s = disconnected. A dead phone is
+  // noticed within ~15 s (the defaults take up to 45 s).
+  pingInterval: 10_000,
+  pingTimeout: 5_000,
+});
+registerRoomHandlers(io);
+
+// A failed database call inside a socket handler: log it instead of
+// crashing the whole server.
+process.on("unhandledRejection", (err) => console.error(err));
+
 try {
   await connectDB(process.env.MONGODB_URI);
-  app.listen(PORT, () => {
+  server.listen(PORT, () => {
     console.log(`API listening on http://localhost:${PORT}`);
   });
 } catch (err) {

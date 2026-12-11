@@ -1,8 +1,6 @@
 import { Router } from "express";
-import shareCodes from "./shareCodes.js";
 
+// REST routes go here. Rooms run over Socket.IO (see src/sockets/rooms.js).
 const router = Router();
-
-router.use("/share-codes", shareCodes);
 
 export default router;
