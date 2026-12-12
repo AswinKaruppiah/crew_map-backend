@@ -65,8 +65,8 @@ export function registerRoomHandlers(io) {
   });
 
   // This socket's member goes offline and leaves the Socket.IO room. Their
-  // last position is kept (friends see where they were); once nobody in the
-  // room is online, the room's positions are dropped.
+  // trip, status and last position are all kept (friends see where they
+  // were, and they come back as they were). Only Leave room removes them.
   async function goOffline(socket) {
     const { code, phone } = socket.data;
     if (!code) return;
@@ -80,7 +80,6 @@ export function registerRoomHandlers(io) {
     );
     log(socket, `offline: ${phone} in ${code}`);
     if (!room) return; // no longer a member (removed meanwhile)
-    if (!room.members.some((m) => m.isActive)) liveByRoom.delete(code);
     sendMembers(room);
   }
 
@@ -91,6 +90,10 @@ export function registerRoomHandlers(io) {
     socket.join(room.code);
     sendMembers(room);
   }
+
+  // `status` if it's a real one, otherwise `fallback` (older apps send none).
+  const statusOr = (status, fallback) =>
+    STATUSES.includes(status) ? status : fallback;
 
   // True if another connection is in room `code` as `phone` right now.
   async function isOnline(code, phone, socket) {
@@ -121,30 +124,46 @@ export function registerRoomHandlers(io) {
       log(socket, `← ${event}`, data);
     });
 
-    // New room for the creator's pin ({ name, lngLat }), with the creator
-    // as the host.
-    socket.on("room:create", async ({ name, phone, destination }, reply) => {
-      const started = Date.now();
-      if (!isDestination(destination)) {
-        log(socket, "→ create refused: no destination");
-        return reply({ ok: false, error: "Drop a pin first" });
-      }
-      const room = await Room.create({
-        code: generateCode(),
-        destination: { name: destination.name, lngLat: destination.lngLat },
-        members: [{ name, phone, host: true, isActive: true }],
-      });
-      await enter(socket, room, phone);
-      log(socket, `→ created ${room.code} (${Date.now() - started}ms)`);
-      reply({ ok: true, room: toApp(room) });
-    });
+    // New room for the creator's pin ({ name, lngLat }). `host: true` only
+    // records who made it; the creator is a member like everyone else.
+    // `status` is the creator's trip status right now (a room can be made
+    // mid-trip).
+    socket.on(
+      "room:create",
+      async ({ name, phone, destination, status }, reply) => {
+        const started = Date.now();
+        if (!isDestination(destination)) {
+          log(socket, "→ create refused: no destination");
+          return reply({ ok: false, error: "Drop a pin first" });
+        }
+        const room = await Room.create({
+          code: generateCode(),
+          destination: { name: destination.name, lngLat: destination.lngLat },
+          members: [
+            {
+              name,
+              phone,
+              host: true,
+              isActive: true,
+              status: statusOr(status, "not-started"),
+            },
+          ],
+        });
+        await enter(socket, room, phone);
+        log(socket, `→ created ${room.code} (${Date.now() - started}ms)`);
+        reply({ ok: true, room: toApp(room) });
+      },
+    );
 
     // Join with a code:
     //   no room                → "Room not found"
     //   phone here and online  → "already in the room"
     //   phone here, offline    → back online
     //   new phone              → added
-    socket.on("room:join", async ({ code, name, phone }, reply) => {
+    // `status` is the phone's trip status right now. It's set before the
+    // others are told, so they never see the status saved before this phone
+    // went offline flash up first.
+    socket.on("room:join", async ({ code, name, phone, status }, reply) => {
       const started = Date.now();
       const room = await Room.findOne({ code });
       if (!room) {
@@ -175,8 +194,15 @@ export function registerRoomHandlers(io) {
       if (member) {
         member.isActive = true;
         member.name = name;
+        member.status = statusOr(status, member.status);
       } else {
-        room.members.push({ name, phone, host: false, isActive: true });
+        room.members.push({
+          name,
+          phone,
+          host: false,
+          isActive: true,
+          status: statusOr(status, "not-started"),
+        });
       }
       await room.save();
 
@@ -202,7 +228,10 @@ export function registerRoomHandlers(io) {
         { code, "members.phone": phone },
         { $set: { "members.$.trip": trip } },
       );
-      log(socket, `→ trip saved for ${phone} in ${code} (${trip.route.length} points)`);
+      log(
+        socket,
+        `→ trip saved for ${phone} in ${code} (${trip.route.length} points)`,
+      );
       socket.to(code).emit("trip:updated", { phone, trip });
     });
 
@@ -212,7 +241,10 @@ export function registerRoomHandlers(io) {
     socket.on("location:update", (live) => {
       const { code, phone } = socket.data;
       if (!code || !live) return;
-      log(socket, `← location ${phone} in ${code} ${JSON.stringify(live.lngLat)}`);
+      log(
+        socket,
+        `← location ${phone} in ${code} ${JSON.stringify(live.lngLat)}`,
+      );
       setLive(socket, live);
       socket.to(code).emit("location:updated", { phone, live });
     });
