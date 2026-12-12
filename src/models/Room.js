@@ -9,6 +9,9 @@ export const STATUSES = ["not-started", "driving", "stopped", "arrived"];
 // `host` only records who created the room: every member is treated the
 // same. `trip` is their own trip to the pin ({ destination, mode, route }),
 // sent on Start and on every reroute; null until they start.
+// `lastLive` is their last known position ({ lngLat, heading, speed,
+// remaining }), saved only at key moments (Stop / Arrive, going offline) so
+// it survives a server restart. The every-2-s updates stay in memory.
 const memberSchema = new mongoose.Schema(
   {
     name: { type: String, required: true, trim: true },
@@ -18,6 +21,7 @@ const memberSchema = new mongoose.Schema(
     status: { type: String, enum: STATUSES, default: "not-started" },
     joinedAt: { type: Date, default: Date.now },
     trip: { type: mongoose.Schema.Types.Mixed, default: null },
+    lastLive: { type: mongoose.Schema.Types.Mixed, default: null },
   },
   { _id: false },
 );

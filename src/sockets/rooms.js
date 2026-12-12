@@ -24,6 +24,10 @@ const log = (socket, ...args) =>
 //                    member, sent as status:updated { phone, status, live }.
 //                    `live` is the final position on Stop / Arrive.
 //
+// Positions: memory holds the newest one; the DB (`members.lastLive`) holds
+// the last known one, written only on Stop / Arrive and on going offline, so
+// it survives a server restart. Memory wins when both exist.
+//
 // Offline vs left:
 //   disconnect   lost internet or closed the app: marked offline, everything
 //                kept, so they can come back
@@ -51,7 +55,8 @@ export function registerRoomHandlers(io) {
     io.to(room.code).emit("room:members", membersOf(room));
 
   // The room as the app gets it, with everyone's trip and latest position,
-  // keyed by phone — so a late joiner sees everyone at once.
+  // keyed by phone — so a late joiner sees everyone at once. Positions come
+  // from memory, falling back to the one saved in the DB (after a restart).
   //   { code, destination, members, trips: { phone: trip },
   //     live: { phone: live } }
   const toApp = (room) => ({
@@ -61,21 +66,35 @@ export function registerRoomHandlers(io) {
     trips: Object.fromEntries(
       room.members.filter((m) => m.trip).map((m) => [m.phone, m.trip]),
     ),
-    live: Object.fromEntries(liveByRoom.get(room.code) ?? []),
+    live: {
+      ...Object.fromEntries(
+        room.members
+          .filter((m) => m.lastLive)
+          .map((m) => [m.phone, m.lastLive]),
+      ),
+      ...Object.fromEntries(liveByRoom.get(room.code) ?? []),
+    },
   });
 
   // This socket's member goes offline and leaves the Socket.IO room. Their
   // trip, status and last position are all kept (friends see where they
   // were, and they come back as they were). Only Leave room removes them.
+  // Their last position is saved to the DB here, so it survives a restart.
   async function goOffline(socket) {
     const { code, phone } = socket.data;
     if (!code) return;
     socket.leave(code);
     socket.data = {};
 
+    const live = liveByRoom.get(code)?.get(phone);
     const room = await Room.findOneAndUpdate(
       { code, "members.phone": phone },
-      { $set: { "members.$.isActive": false } },
+      {
+        $set: {
+          "members.$.isActive": false,
+          ...(live && { "members.$.lastLive": live }),
+        },
+      },
       { returnDocument: "after" },
     );
     log(socket, `offline: ${phone} in ${code}`);
@@ -258,9 +277,15 @@ export function registerRoomHandlers(io) {
       if (!STATUSES.includes(status)) {
         return log(socket, `status:update ignored: bad status ${status}`);
       }
+      // The final position on Stop / Arrive is saved too (see top).
       await Room.updateOne(
         { code, "members.phone": phone },
-        { $set: { "members.$.status": status } },
+        {
+          $set: {
+            "members.$.status": status,
+            ...(live && { "members.$.lastLive": live }),
+          },
+        },
       );
       if (live) setLive(socket, live);
       log(socket, `→ ${phone} in ${code} is ${status}`);
