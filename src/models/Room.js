@@ -1,14 +1,23 @@
 import mongoose from "mongoose";
 
+// Where a member is in their own trip. Kept through going offline.
+export const STATUSES = ["not-started", "driving", "stopped", "arrived"];
+
 // One person in a room. `phone` identifies them (once per room);
-// `isActive` is true while their socket is connected.
+// `isActive` is true while their socket is connected (false = offline: lost
+// internet or closed the app; Leave room removes the member instead).
+// `host` only records who created the room: every member is treated the
+// same. `trip` is their own trip to the pin ({ destination, mode, route }),
+// sent on Start and on every reroute; null until they start.
 const memberSchema = new mongoose.Schema(
   {
     name: { type: String, required: true, trim: true },
     phone: { type: String, required: true },
     host: { type: Boolean, default: false },
     isActive: { type: Boolean, default: true },
+    status: { type: String, enum: STATUSES, default: "not-started" },
     joinedAt: { type: Date, default: Date.now },
+    trip: { type: mongoose.Schema.Types.Mixed, default: null },
   },
   { _id: false },
 );
@@ -26,13 +35,11 @@ const destinationSchema = new mongoose.Schema(
 );
 
 // A room, found by its 6-digit code. Anyone with the code can join.
-// `trip` is filled in by the host in a later step.
 const roomSchema = new mongoose.Schema(
   {
     code: { type: String, required: true, unique: true },
     destination: { type: destinationSchema, default: null },
     members: { type: [memberSchema], default: [] },
-    trip: { type: mongoose.Schema.Types.Mixed, default: null },
   },
   { timestamps: true },
 );

@@ -1,4 +1,4 @@
-import { Room } from "../models/Room.js";
+import { Room, STATUSES } from "../models/Room.js";
 import { generateCode } from "../utils/generateCode.js";
 import { isDestination } from "../utils/isDestination.js";
 
@@ -9,26 +9,64 @@ const log = (socket, ...args) =>
     ...args,
   );
 
-// Rooms over Socket.IO. Each socket remembers its room, phone and whether
-// it's the host in socket.data, so on disconnect we know who went offline
-// and only the host can send the trip and location.
+// Rooms over Socket.IO. Each socket remembers its room and phone in
+// socket.data, so on disconnect we know who went offline and whose trip and
+// location an update is. Every member is treated the same: the creator has
+// no special rules.
 // Replies are { ok: true, room } or { ok: false, error }.
+//
+// Every member shares their own trip, position and status:
+//   trip:update      { destination, mode, route }, on Start and reroute —
+//                    saved on the member, sent as trip:updated { phone, trip }
+//   location:update  { lngLat, heading, speed, remaining }, every ~2 s —
+//                    in memory only, sent as location:updated { phone, live }
+//   status:update    { status, live? }, when it changes — saved on the
+//                    member, sent as status:updated { phone, status, live }.
+//                    `live` is the final position on Stop / Arrive.
+//
+// Offline vs left:
+//   disconnect   lost internet or closed the app: marked offline, everything
+//                kept, so they can come back
+//   room:leave   tapped Leave room: removed with their trip, position and
+//                status; the others get member:left { phone, name }
 export function registerRoomHandlers(io) {
-  // The host's latest position per room code. Kept in memory only: it
-  // changes every few seconds and only the newest one matters.
+  // Each member's latest position: room code → Map(phone → live). Kept in
+  // memory only: it changes every few seconds and only the newest matters.
   const liveByRoom = new Map();
+
+  // Members as the app gets them: without their trips (routes are big, and
+  // the list is sent on every join and leave).
+  const membersOf = (room) =>
+    room.members.map(({ name, phone, host, isActive, status, joinedAt }) => ({
+      name,
+      phone,
+      host,
+      isActive,
+      status,
+      joinedAt,
+    }));
 
   // Tell everyone in the room the current member list.
   const sendMembers = (room) =>
-    io.to(room.code).emit("room:members", room.members);
+    io.to(room.code).emit("room:members", membersOf(room));
 
-  // The room as the app gets it: saved fields plus the latest position.
-  const withLive = (room) => ({
-    ...room.toJSON(),
-    live: liveByRoom.get(room.code) ?? null,
+  // The room as the app gets it, with everyone's trip and latest position,
+  // keyed by phone — so a late joiner sees everyone at once.
+  //   { code, destination, members, trips: { phone: trip },
+  //     live: { phone: live } }
+  const toApp = (room) => ({
+    code: room.code,
+    destination: room.destination,
+    members: membersOf(room),
+    trips: Object.fromEntries(
+      room.members.filter((m) => m.trip).map((m) => [m.phone, m.trip]),
+    ),
+    live: Object.fromEntries(liveByRoom.get(room.code) ?? []),
   });
 
-  // This socket's member goes offline and leaves the Socket.IO room.
+  // This socket's member goes offline and leaves the Socket.IO room. Their
+  // last position is kept (friends see where they were); once nobody in the
+  // room is online, the room's positions are dropped.
   async function goOffline(socket) {
     const { code, phone } = socket.data;
     if (!code) return;
@@ -41,16 +79,30 @@ export function registerRoomHandlers(io) {
       { returnDocument: "after" },
     );
     log(socket, `offline: ${phone} in ${code}`);
+    if (!room) return; // no longer a member (removed meanwhile)
+    if (!room.members.some((m) => m.isActive)) liveByRoom.delete(code);
     sendMembers(room);
   }
 
   // This socket is now `phone` in `room` (leaving any room it was in).
   async function enter(socket, room, phone) {
     await goOffline(socket);
-    const { host } = room.members.find((m) => m.phone === phone);
-    socket.data = { code: room.code, phone, host };
+    socket.data = { code: room.code, phone };
     socket.join(room.code);
     sendMembers(room);
+  }
+
+  // True if another connection is in room `code` as `phone` right now.
+  async function isOnline(code, phone, socket) {
+    const sockets = await io.in(code).fetchSockets();
+    return sockets.some((s) => s.id !== socket.id && s.data.phone === phone);
+  }
+
+  // Keeps this member's latest position (in memory).
+  function setLive(socket, live) {
+    const { code, phone } = socket.data;
+    if (!liveByRoom.has(code)) liveByRoom.set(code, new Map());
+    liveByRoom.get(code).set(phone, live);
   }
 
   io.on("connection", (socket) => {
@@ -84,7 +136,7 @@ export function registerRoomHandlers(io) {
       });
       await enter(socket, room, phone);
       log(socket, `→ created ${room.code} (${Date.now() - started}ms)`);
-      reply({ ok: true, room: withLive(room) });
+      reply({ ok: true, room: toApp(room) });
     });
 
     // Join with a code:
@@ -108,8 +160,11 @@ export function registerRoomHandlers(io) {
         });
       }
 
+      // "Already in the room" only if a live connection for this phone is
+      // in it. `isActive` alone can be stale: a server restart or crash
+      // never marks anyone offline, which used to lock them out for good.
       const member = room.members.find((m) => m.phone === phone);
-      if (member?.isActive) {
+      if (member?.isActive && (await isOnline(code, phone, socket))) {
         log(socket, `→ join ${code} refused: ${phone} already online`);
         return reply({
           ok: false,
@@ -130,29 +185,86 @@ export function registerRoomHandlers(io) {
         socket,
         `→ joined ${code} as ${phone} (${member ? "rejoin" : "new"}, ${Date.now() - started}ms)`,
       );
-      // Includes the trip and the host's last position, so a late joiner
-      // sees everything at once.
-      reply({ ok: true, room: withLive(room) });
+      // Includes everyone's trip and last position, so a late joiner sees
+      // everything at once.
+      reply({ ok: true, room: toApp(room) });
     });
 
-    // Host only: the trip ({ destination, mode, route }), on Start and on
-    // every reroute. Saved, then sent to everyone else in the room.
+    // Any member: their trip ({ destination, mode, route }), on Start and on
+    // every reroute. Saved on their member entry, then sent to everyone else.
     socket.on("trip:update", async (trip) => {
-      const { code, host } = socket.data;
-      if (!host) return log(socket, "trip:update ignored: not the host");
-      await Room.updateOne({ code }, { trip });
-      log(socket, `→ trip saved for ${code} (${trip.route.length} points)`);
-      socket.to(code).emit("trip:updated", trip);
+      const { code, phone } = socket.data;
+      if (!code) return log(socket, "trip:update ignored: not in a room");
+      if (!Array.isArray(trip?.route)) {
+        return log(socket, "trip:update ignored: no route");
+      }
+      await Room.updateOne(
+        { code, "members.phone": phone },
+        { $set: { "members.$.trip": trip } },
+      );
+      log(socket, `→ trip saved for ${phone} in ${code} (${trip.route.length} points)`);
+      socket.to(code).emit("trip:updated", { phone, trip });
     });
 
-    // Host only: the latest position ({ lngLat, heading, speed, remaining }),
-    // every ~2 s while driving. Kept in memory and sent to everyone else.
+    // Any member: their latest position ({ lngLat, heading, speed,
+    // remaining }), every ~2 s while driving. Kept in memory and sent to
+    // everyone else.
     socket.on("location:update", (live) => {
-      const { code, host } = socket.data;
-      if (!host) return log(socket, "location:update ignored: not the host");
-      log(socket, `← location ${code} ${JSON.stringify(live.lngLat)}`);
-      liveByRoom.set(code, live);
-      socket.to(code).emit("location:updated", live);
+      const { code, phone } = socket.data;
+      if (!code || !live) return;
+      log(socket, `← location ${phone} in ${code} ${JSON.stringify(live.lngLat)}`);
+      setLive(socket, live);
+      socket.to(code).emit("location:updated", { phone, live });
+    });
+
+    // Any member: their status changed (not-started, driving, stopped,
+    // arrived). On Stop / Arrive it carries the final position, so the frozen
+    // dot is exactly where they ended up. Saved, then sent to everyone else.
+    socket.on("status:update", async ({ status, live } = {}) => {
+      const { code, phone } = socket.data;
+      if (!code) return log(socket, "status:update ignored: not in a room");
+      if (!STATUSES.includes(status)) {
+        return log(socket, `status:update ignored: bad status ${status}`);
+      }
+      await Room.updateOne(
+        { code, "members.phone": phone },
+        { $set: { "members.$.status": status } },
+      );
+      if (live) setLive(socket, live);
+      log(socket, `→ ${phone} in ${code} is ${status}`);
+      socket.to(code).emit("status:updated", {
+        phone,
+        status,
+        live: live ?? null,
+      });
+    });
+
+    // Leave room: removed from the room with their trip, position and
+    // status — not just offline. The others get the new member list and
+    // member:left, so they know it was on purpose. The app disconnects after
+    // the reply. The room goes on for everyone else, even if it was the
+    // creator who left.
+    socket.on("room:leave", async (...args) => {
+      // The reply is the last argument (there may be no data before it).
+      const reply = args.findLast((arg) => typeof arg === "function");
+      const { code, phone } = socket.data;
+      if (!code) return reply?.({ ok: true, room: null });
+      socket.leave(code);
+      socket.data = {}; // so the disconnect after this doesn't mark offline
+
+      const before = await Room.findOneAndUpdate(
+        { code },
+        { $pull: { members: { phone } } },
+        { returnDocument: "before" },
+      );
+      const name = before?.members.find((m) => m.phone === phone)?.name;
+      liveByRoom.get(code)?.delete(phone);
+
+      const room = await Room.findOne({ code });
+      if (room) sendMembers(room);
+      io.to(code).emit("member:left", { phone, name });
+      log(socket, `→ ${phone} (${name}) left ${code}`);
+      reply?.({ ok: true, room: null });
     });
 
     // Leave, Stop, app closed, internet lost: all end up here.
