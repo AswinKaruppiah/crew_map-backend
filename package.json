@@ -6,10 +6,10 @@
   "main": "src/server.js",
   "scripts": {
     "dev": "nodemon --env-file=.env src/server.js",
-    "start": "node --env-file=.env src/server.js"
+    "start": "node --env-file-if-exists=.env src/server.js"
   },
   "engines": {
-    "node": ">=20.6"
+    "node": ">=22.9"
   },
   "dependencies": {
     "cors": "^2.8.6",
