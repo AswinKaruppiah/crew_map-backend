@@ -48,4 +48,10 @@ const roomSchema = new mongoose.Schema(
   { timestamps: true },
 );
 
+// Abandoned rooms clean themselves up: MongoDB deletes a room 24 h after its
+// last save (join, leave, going offline, Start / Stop / Arrive, reroute).
+// Each save pushes the deadline back. The every-2-s positions are in memory
+// only, so they don't count. Runs inside MongoDB, even while the server sleeps.
+roomSchema.index({ updatedAt: 1 }, { expireAfterSeconds: 60 * 60 * 24 });
+
 export const Room = mongoose.model("Room", roomSchema);
