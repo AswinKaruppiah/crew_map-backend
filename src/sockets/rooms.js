@@ -32,7 +32,9 @@ const log = (socket, ...args) =>
 //   disconnect   lost internet or closed the app: marked offline, everything
 //                kept, so they can come back
 //   room:leave   tapped Leave room: removed with their trip, position and
-//                status; the others get member:left { phone, name }
+//                status; the others get member:left { phone, name, stays }.
+//                Except after arriving: kept as `left` at their last
+//                position (stays: true), so friends still see where they are
 export function registerRoomHandlers(io) {
   // Each member's latest position: room code → Map(phone → live). Kept in
   // memory only: it changes every few seconds and only the newest matters.
@@ -41,14 +43,17 @@ export function registerRoomHandlers(io) {
   // Members as the app gets them: without their trips (routes are big, and
   // the list is sent on every join and leave).
   const membersOf = (room) =>
-    room.members.map(({ name, phone, host, isActive, status, joinedAt }) => ({
-      name,
-      phone,
-      host,
-      isActive,
-      status,
-      joinedAt,
-    }));
+    room.members.map(
+      ({ name, phone, host, isActive, status, joinedAt, left }) => ({
+        name,
+        phone,
+        host,
+        isActive,
+        status,
+        joinedAt,
+        left,
+      }),
+    );
 
   // Tell everyone in the room the current member list.
   const sendMembers = (room) =>
@@ -212,6 +217,7 @@ export function registerRoomHandlers(io) {
 
       if (member) {
         member.isActive = true;
+        member.left = false;
         member.name = name;
         member.status = statusOr(status, member.status);
       } else {
@@ -301,6 +307,8 @@ export function registerRoomHandlers(io) {
     // member:left, so they know it was on purpose. The app disconnects after
     // the reply. The room goes on for everyone else, even if it was the
     // creator who left.
+    // Left after arriving: kept instead, marked `left` at their last
+    // position (stays: true), so friends still see where they are.
     socket.on("room:leave", async (...args) => {
       // The reply is the last argument (there may be no data before it).
       const reply = args.findLast((arg) => typeof arg === "function");
@@ -309,18 +317,32 @@ export function registerRoomHandlers(io) {
       socket.leave(code);
       socket.data = {}; // so the disconnect after this doesn't mark offline
 
-      const before = await Room.findOneAndUpdate(
-        { code },
-        { $pull: { members: { phone } } },
-        { returnDocument: "before" },
-      );
-      const name = before?.members.find((m) => m.phone === phone)?.name;
-      liveByRoom.get(code)?.delete(phone);
+      const before = await Room.findOne({ code });
+      const member = before?.members.find((m) => m.phone === phone);
+      const name = member?.name;
+      const stays = member?.status === "arrived";
+
+      if (stays) {
+        const live = liveByRoom.get(code)?.get(phone);
+        await Room.updateOne(
+          { code, "members.phone": phone },
+          {
+            $set: {
+              "members.$.isActive": false,
+              "members.$.left": true,
+              ...(live && { "members.$.lastLive": live }),
+            },
+          },
+        );
+      } else {
+        await Room.updateOne({ code }, { $pull: { members: { phone } } });
+        liveByRoom.get(code)?.delete(phone);
+      }
 
       const room = await Room.findOne({ code });
       if (room) sendMembers(room);
-      io.to(code).emit("member:left", { phone, name });
-      log(socket, `→ ${phone} (${name}) left ${code}`);
+      io.to(code).emit("member:left", { phone, name, stays });
+      log(socket, `→ ${phone} (${name}) left ${code}${stays ? " (kept)" : ""}`);
       reply?.({ ok: true, room: null });
     });
 

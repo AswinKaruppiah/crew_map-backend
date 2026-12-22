@@ -12,6 +12,8 @@ export const STATUSES = ["not-started", "driving", "stopped", "arrived"];
 // `lastLive` is their last known position ({ lngLat, heading, speed,
 // remaining }), saved only at key moments (Stop / Arrive, going offline) so
 // it survives a server restart. The every-2-s updates stay in memory.
+// `left` is true for a member who tapped Leave room after arriving: kept at
+// their last position instead of removed (see room:leave).
 const memberSchema = new mongoose.Schema(
   {
     name: { type: String, required: true, trim: true },
@@ -22,6 +24,7 @@ const memberSchema = new mongoose.Schema(
     joinedAt: { type: Date, default: Date.now },
     trip: { type: mongoose.Schema.Types.Mixed, default: null },
     lastLive: { type: mongoose.Schema.Types.Mixed, default: null },
+    left: { type: Boolean, default: false },
   },
   { _id: false },
 );
