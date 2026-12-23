@@ -18,7 +18,7 @@ const log = (socket, ...args) =>
 // Every member shares their own trip, position and status:
 //   trip:update      { destination, mode, route }, on Start and reroute —
 //                    saved on the member, sent as trip:updated { phone, trip }
-//   location:update  { lngLat, heading, speed, remaining }, every ~2 s —
+//   location:update  { lngLat, heading, speed, remaining }, every ~1 s —
 //                    in memory only, sent as location:updated { phone, live }
 //   status:update    { status, live? }, when it changes — saved on the
 //                    member, sent as status:updated { phone, status, live }.
@@ -139,7 +139,7 @@ export function registerRoomHandlers(io) {
     );
 
     // Every event that arrives, before its handler runs. Location updates
-    // (every 2 s) are logged briefly in their handler instead.
+    // (every second) are logged briefly in their handler instead.
     socket.onAny((event, data) => {
       if (event === "location:update") return;
       if (event === "trip:update") {
@@ -261,7 +261,7 @@ export function registerRoomHandlers(io) {
     });
 
     // Any member: their latest position ({ lngLat, heading, speed,
-    // remaining }), every ~2 s while driving. Kept in memory and sent to
+    // remaining }), about every second while driving. Kept in memory and sent to
     // everyone else.
     socket.on("location:update", (live) => {
       const { code, phone } = socket.data;
